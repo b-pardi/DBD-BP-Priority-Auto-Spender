@@ -14,7 +14,7 @@ import webbrowser
 import customtkinter as ctk
 
 from src import paths
-from . import config_io, scrape_runner, theme, updater
+from . import config_io, outline_drag, scrape_runner, theme, updater
 from .widgets import tooltip
 from .widgets.emblem import BloodwebMark
 from .screens.priorities import PrioritiesScreen
@@ -107,6 +107,8 @@ class App(ctk.CTk):
             )
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        # move/resize as an outline: live ones stutter with this many widgets (see outline_drag)
+        outline_drag.install(self)
         self.after(200, self._maybe_post_update_refresh)  # post-update refresh, else first-run prompt
         self.after(400, self._prewarm_library)         # ...and paint before we take cpu for icons
         self.after(1500, self._check_updates_on_launch)  # background app-update check, silent on fail

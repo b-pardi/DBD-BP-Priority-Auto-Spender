@@ -17,6 +17,10 @@
 - debug view rings now show the priority list: an available node is green if a rule wants it (brighter ring = higher on the list, tier shown in its label) and blue if none does; the center node is white
 - new dev tool `tools/calibrate_layout.py` re-measures the slot table from ~10 saved raw frames
 - selftest detection fixtures replaced with frames of the new layout
+- the app window now moves and resizes as an outline and jumps into place on release, instead of redrawing while dragged
+    - dragging it live was choppy, worst with the game running: every widget is its own native window and windows gets slower at moving a window the more of those it holds
+    - done by turning windows' "show window contents while dragging" off only while the app's own window is being moved or resized, your saved windows setting is not touched (already have it off? nothing changes)
+- fixed a steady ui hitch on every screen: the run screen redrew its status widgets every 150ms even when nothing had changed
 
 ### v0.3.4-beta
 - removed socket shape reading serving as a reason to fallback to ocr, just log instead

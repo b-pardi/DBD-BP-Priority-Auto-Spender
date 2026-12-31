@@ -99,6 +99,7 @@ class RunScreen(ctk.CTkFrame):
         # arm the controller (and so the global hotkeys) at build time, not on the first Start
         # click: the start hotkey now starts runs too, and it can't do that while unregistered.
         self._ensure_controller()
+        self._shown = None   # the inputs _poll last drew the status widgets from (see _poll)
         self.after(150, self._poll)
 
     def _sync_toggles(self):
@@ -212,13 +213,23 @@ class RunScreen(ctk.CTkFrame):
                 self._start()
 
         state = self.controller.state() if self.controller else "Idle"
+        active = (self.controller is not None and self.controller.thread is not None
+                  and self.controller.thread.is_alive())
+        # everything below only restates the widgets from these inputs, so skip it while none of them
+        # has changed. a ctk configure() redraws the widget even when handed the value it already
+        # has, and six of them every tick was ~17ms of the ui thread every 150ms, for the whole life
+        # of the app: a steady hitch in window drags, scrolling and typing on every screen.
+        shown = (state, active, self._selftesting, bool(self.sim_var.get()), bool(self.dry_var.get()),
+                 self._start_key)
+        if shown == self._shown:
+            self.after(150, self._poll)
+            return
+        self._shown = shown
         self.status.configure(text=state)
         self.start_btn.configure(
             text={"Idle": "Start", "Running": "Pause", "Paused": "Resume"}[state]
                  + f" ({self._start_key})")
         # lock the mode toggles while a run thread is active so they can't change mid-run.
-        active = (self.controller is not None and self.controller.thread is not None
-                  and self.controller.thread.is_alive())
         if active:
             self.sim_chk.configure(state="disabled")
             self.dry_chk.configure(state="disabled")

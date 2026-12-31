@@ -37,12 +37,16 @@ from .resolution import Resolution
 #   skip  couldn't run this check here (missing prerequisite it can't be blamed for).
 Result = namedtuple("Result", "name status detail")
 
-# curated ground-truth fixtures (data/selftest, bundled). coords are in the web_bbox crop, matching
-# eval_matchers.GOLD; levels self-encode in the filename; the reads were confirmed on the q90 jpgs.
+# curated ground-truth fixtures (data/selftest, bundled). coords are in the web_bbox crop; levels
+# self-encode in the filename; the reads were confirmed on the q90 jpgs.
+# the gold frames must show the CURRENT web layout (Resolution.LATTICE_SEED): the two here are from
+# dec 2026, after the slots moved. the older web-0051xx frames stay bundled for the ocr checks only,
+# detection can no longer place their nodes.
 GOLD = {
-    "web-005122.jpg": {(373, 327): "banquetMedKit", (757, 632): "banquetToolbox",
-                       (289, 638): "banquetFlashlight", (470, 639): "10thAnniversary"},
-    "web-005135.jpg": {(610, 396): "banquetFlashlight", (471, 474): "10thAnniversary"},
+    "web-031255.jpg": {(680, 236): "flashlight", (392, 316): "rubberGrip",
+                       (607, 983): "whiteWard", (844, 919): "uniqueWeddingRing"},
+    "web-031240.jpg": {(392, 716): "scraps", (221, 290): "gripWrench",
+                       (900, 596): "protectiveGloves", (819, 316): "leatherGrip"},
 }
 LEVELS = {"web-L1.jpg": 1, "web-L30.jpg": 30, "web-L50.jpg": 50}
 PRESTIGE_READY = "web-prestige-ready.jpg"      # prestige star showing; read_prestige_level reads a number

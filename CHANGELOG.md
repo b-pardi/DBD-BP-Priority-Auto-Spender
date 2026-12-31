@@ -1,5 +1,23 @@
 ## Changelog
 
+### v0.3.5-beta
+- fixed most nodes being missed or circled off-center after the dec 2026 game update moved the bloodweb
+    - the web is no longer an even ring grid: the rings were pulled in by different amounts, nodes shrank ~15%, and each of the 30 slots sits at its own fixed spot up to 35px off the old grid
+    - the slot lattice is now a measured 30 slot table hung off the center node instead of three ring radii, so the fit only has to find the scale
+    - node radius, presence template size and the template cache name updated to the new look (old cached templates are ignored)
+- slots now self-correct: each slot remembers where its nodes were actually seen and shifts to match once that is consistent (8-20px moves only, real available nodes only, one sighting per slot per 30s)
+    - it can never add a slot or keep an off-slot circle, so background junk still gets dropped
+- a bigger layout change now says so in the log instead of silently skipping nodes ("[lattice] WARNING ...")
+- bought nodes the detector used to skip are now listed: a slot nothing claimed is read for the bright red bought ring (11 webs: every web now reads all 26 nodes)
+- new layout editor in the debug screen (Edit layout, top right of the detector view) to fix a moved web without waiting on a release
+    - shows the 30 slots over the clean frame; "Snap to this frame" moves each slot onto the node sitting in it, measured off the node's colored plate
+    - one web only fills 20-25 of the 30 slots, so the rest stay amber until another web is snapped or they are dragged into place
+    - drag a circle to move one slot, shift-drag to resize its whole ring, -/+ for the node size
+    - Apply saves it as your own table (`usr/slot-table.json`), Reset to built-in removes it; a later release with a re-measured built-in table takes over from an older saved one
+- debug view rings now show the priority list: an available node is green if a rule wants it (brighter ring = higher on the list, tier shown in its label) and blue if none does; the center node is white
+- new dev tool `tools/calibrate_layout.py` re-measures the slot table from ~10 saved raw frames
+- selftest detection fixtures replaced with frames of the new layout
+
 ### v0.3.4-beta
 - removed socket shape reading serving as a reason to fallback to ocr, just log instead
 - fixed killswitch not interrupting ocr reading routine

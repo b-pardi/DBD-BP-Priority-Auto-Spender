@@ -1,8 +1,9 @@
 """the nav-rail brand mark: an actual bloodweb, drawn from the detector's own lattice.
 
-not a generic web. these are the real numbers the detector snaps nodes to (Resolution.LATTICE_*): a
-center node plus rings of 6, 12 and 12 slots at fixed radii and phases. so the mark is literally a
-picture of the thing the app reads, and if the game ever moves the lattice the logo moves with it.
+not a generic web. these are the real numbers the detector snaps nodes to (Resolution.LATTICE_SEED): a
+center node plus rings of 6, 12 and 12 slots at their measured, slightly uneven positions. so the mark
+is literally a picture of the thing the app reads, and when the game moves the lattice the logo moves
+with it.
 
 the center node -- the one the spender clicks to auto-spend the rest of a level -- breathes, because
 that's the node the whole tool is walking toward. the pulse is two itemconfig calls on a slow timer,
@@ -39,14 +40,12 @@ class BloodwebMark(tk.Canvas):
     def _rings(self):
         """the lattice in canvas coords: a list per ring of (x, y), scaled to fit the widget."""
         c = self.size / 2
-        scale = (c - 7) / max(Resolution.LATTICE_RADII)   # 7px of air for the outermost node dot
-        rings = []
-        for radius, phase, slots in zip(Resolution.LATTICE_RADII, Resolution.LATTICE_PHASES,
-                                        Resolution.LATTICE_SLOTS):
-            r = radius * scale
-            rings.append([(c + r * math.cos(math.radians(phase + i * 360.0 / slots)),
-                           c - r * math.sin(math.radians(phase + i * 360.0 / slots)))
-                          for i in range(slots)])
+        seed = Resolution.LATTICE_SEED    # (dx, dy) off the center node, image coords like the canvas
+        scale = (c - 7) / max(math.hypot(x, y) for x, y in seed)   # 7px of air for the outermost node dot
+        rings, start = [], 0
+        for slots in Resolution.LATTICE_SLOTS:
+            rings.append([(c + x * scale, c + y * scale) for x, y in seed[start:start + slots]])
+            start += slots
         return c, rings
 
     def _draw(self):

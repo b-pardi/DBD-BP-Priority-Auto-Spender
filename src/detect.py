@@ -9,6 +9,7 @@ every coord is found dynamically (no hardcoded positions) so it works for varyin
 import argparse
 import hashlib
 import json
+import time
 from pathlib import Path
 import cv2
 import numpy as np
@@ -593,20 +594,34 @@ def find_circles(
 
 
 # ---------------------------------------------------------------------------
-# slot lattice: bloodweb nodes sit on a FIXED polar grid around the web center (Resolution.LATTICE_*).
+# slot lattice: bloodweb nodes sit at 30 FIXED slots around the center node (Resolution.LATTICE_SEED).
 # find_circles' contour pass both misses real nodes (dim/unreachable, event golds) and invents circles from fog/ground/web junctions,
-# but the two populations separate cleanly by distance to the nearest slot (~10px real vs 40px+ junk on every web measured).
-# so: fit the lattice, SNAP what lands on a slot, DROP what doesn't, and run a matched-filter presence test on the empty slots to recover misses.
+# but the two populations separate cleanly by distance to the nearest slot (a few px real vs 40px+ junk on every web measured).
+# so: fit the table's scale, SNAP what lands on a slot, DROP what doesn't, and run a matched-filter presence test on the empty slots to recover misses.
+# the table is measured, not derived, so a game update can move it; small per-slot moves are tracked online (update_slot_table) and anything
+# bigger shows up in lattice_stats() as near misses, the cue to re-measure with tools/calibrate_layout.py.
 # ---------------------------------------------------------------------------
 
+LAYOUT_VERSION = 2       # bump when the web's layout or node look changes: it names the ring-template and slot caches, so stale ones are ignored
 LATTICE_SNAP_TOL = 25    # baseline px, max circle-to-slot distance to accept a snap
 LATTICE_TPL_TOL = 12     # baseline px, only this-well-centered snaps feed the template
-PRESENCE_HALF = 62       # baseline px, half-size of the presence template crop
+PRESENCE_HALF = 52       # baseline px, half-size of the presence template crop (1.24 node radii, ring + a rim of web)
 PRESENCE_SEARCH = 20     # baseline px, +- search window around an empty slot
 PRESENCE_THRESH = 0.32   # presence floor: real misses scored >=0.39, empty slots <=0.27
 PRESENCE_MIN_N = 40      # nodes the template must average before recovery runs (~2 scans)
 PRESENCE_MAX_N = 2000    # stop accumulating here, the mean is long converged
 TPL_CANON = 2 * PRESENCE_HALF   # template edge at baseline scale, one cache serves any resolution
+
+# slot learning: where each slot's nodes are actually seen, kept per slot and folded back into the table.
+# deliberately narrow. it can only MOVE an existing slot a little, never add one and never keep an off-slot circle, because
+# keeping whatever recurs is how background junk became nodes; a layout change bigger than this is a re-measure, not a learn.
+LEARN_BUF = 40           # sightings remembered per slot (oldest dropped first)
+LEARN_MIN_OBS = 8        # sightings a slot needs before its learned position can override the seed
+LEARN_DEADBAND = 8.0     # baseline px: a contour centroid sits up to ~7px off the true node center depending on the node's state, so a smaller median shift is noise and the seed stands
+LEARN_MAX_SHIFT = 20.0   # baseline px, cap on how far learning can carry a slot from its seed
+LEARN_MIN_SNAPPED = 8    # a scan must snap this many circles to teach anything (a bad fit teaches garbage)
+LEARN_MIN_GAP_S = 30.0   # one sighting per slot per this long: a web is rescanned after every buy, and 25 copies of one web's blob would outvote every other web
+NEAR_MISS_MAX = 60       # baseline px: a dropped circle this close to an EMPTY slot is a near miss (see lattice_stats)
 
 
 def set_presence_thresh(v=PRESENCE_THRESH):
@@ -616,23 +631,189 @@ def set_presence_thresh(v=PRESENCE_THRESH):
     PRESENCE_THRESH = float(v)
 
 
+# the user's own measured table, written by the debug screen's layout editor (ui/screens/debug.py) so a
+# moved web can be fixed on the spot instead of waiting on a release. it replaces the built-in seed
+# wholesale: learning then tracks from it exactly as it does from the built-in one.
+USR_LAYOUT = paths.user_base() / "usr" / "slot-table.json"
+NODE_RADIUS_RANGE = (20.0, 80.0)   # baseline px, sanity clamp on a user-set node radius
+
+_LAYOUT = None        # cached (slots (n_slots, 2), node_radius, custom) for the run
+_SLOT_OBS = None      # cached [buf (n_slots, LEARN_BUF, 2) nan-padded, count (n_slots,)] for the run
+_SLOT_TABLE = None    # the effective table derived from it, rebuilt after each update
+_SLOT_SEEN_AT = {}    # slot -> clock time of its last recorded sighting (LEARN_MIN_GAP_S), this run only
+_LEARN_CLOCK = time.monotonic
+_LATTICE_STATS = None
+
+
+def _builtin_tag():
+    """short id of the built-in table + node radius. a user table is only honored while the build it
+    was made on still ships the same built-in: once a release re-measures the layout, an older user
+    table is out of date by definition and the fresh built-in wins."""
+    return hashlib.sha1(repr((Resolution.LATTICE_SEED, Resolution.NODE_RADIUS)).encode()).hexdigest()[:10]
+
+
+def get_layout():
+    """(slots (n_slots, 2) baseline px off the center node, node radius, custom): the user's table
+    from USR_LAYOUT when there is a valid one, else the built-in Resolution.LATTICE_SEED."""
+    global _LAYOUT
+    if _LAYOUT is None:
+        slots = np.asarray(Resolution.LATTICE_SEED, dtype=np.float64)
+        radius, custom = float(Resolution.NODE_RADIUS), False
+        try:
+            if USR_LAYOUT.exists():
+                d = json.loads(USR_LAYOUT.read_text(encoding="utf-8"))
+                usr = np.asarray(d["slots"], dtype=np.float64)
+                if (d.get("built_in") == _builtin_tag() and usr.shape == slots.shape
+                        and np.isfinite(usr).all()):
+                    slots, custom = usr, True
+                    radius = float(np.clip(d.get("node_radius", radius), *NODE_RADIUS_RANGE))
+        except Exception:
+            pass    # unreadable user table: the built-in one is always a working answer
+        _LAYOUT = (slots, radius, custom)
+    return _LAYOUT
+
+
+def _drop_layout_caches():
+    """forget the table and everything derived from it, so the next scan re-reads USR_LAYOUT.
+    the per-slot sightings go too: they were gated on the old table (and the disk copy is keyed on it)."""
+    global _LAYOUT, _SLOT_OBS, _SLOT_TABLE
+    _LAYOUT = _SLOT_OBS = _SLOT_TABLE = None
+    _SLOT_SEEN_AT.clear()
+
+
+def save_layout(slots, node_radius):
+    """make (slots, node_radius) the table every later scan uses (the layout editor's Apply)."""
+    slots = np.asarray(slots, dtype=np.float64)
+    if slots.shape != (sum(Resolution.LATTICE_SLOTS), 2) or not np.isfinite(slots).all():
+        raise ValueError(f"a slot table is {sum(Resolution.LATTICE_SLOTS)} finite (dx, dy) pairs")
+    USR_LAYOUT.parent.mkdir(parents=True, exist_ok=True)
+    USR_LAYOUT.write_text(json.dumps({
+        "built_in": _builtin_tag(),
+        "node_radius": float(np.clip(node_radius, *NODE_RADIUS_RANGE)),
+        "slots": [[round(float(x), 1), round(float(y), 1)] for x, y in slots],
+    }, indent=1), encoding="utf-8")
+    _drop_layout_caches()
+
+
+def reset_layout():
+    """drop the user's table and go back to the built-in one. returns whether there was one."""
+    had = USR_LAYOUT.exists()
+    if had:
+        USR_LAYOUT.unlink()
+    _drop_layout_caches()
+    return had
+
+
+def _seed_table():
+    return get_layout()[0]
+
+
+def node_radius():
+    """node ring radius in baseline px (Resolution.NODE_RADIUS unless the user's table overrides it)."""
+    return get_layout()[1]
+
+
+def _slot_obs_path():
+    return paths.template_cache_dir() / f"slot-layout-v{LAYOUT_VERSION}.npz"
+
+
+def _get_slot_obs():
+    global _SLOT_OBS
+    if _SLOT_OBS is None:
+        seed = _seed_table()
+        obs = [np.full((len(seed), LEARN_BUF, 2), np.nan), np.zeros(len(seed), np.int64)]
+        try:
+            p = _slot_obs_path()
+            if p.exists():
+                z = np.load(p)
+                # sightings are only meaningful against the seed they were gated on: a release that
+                # ships a re-measured table starts learning over rather than replaying old offsets
+                if z["buf"].shape == obs[0].shape and np.array_equal(z["seed"], seed):
+                    obs = [z["buf"].astype(np.float64), z["count"].astype(np.int64)]
+        except Exception:
+            pass    # unreadable cache: it only holds what the next few webs will re-teach
+        _SLOT_OBS = obs
+    return _SLOT_OBS
+
+
+def slot_table():
+    """the slot table in use, (n_slots, 2) baseline px off the center node: the seed, with each slot
+    moved to where its nodes have actually been seen once that evidence is solid (LEARN_MIN_OBS
+    sightings whose median sits past LEARN_DEADBAND, capped at LEARN_MAX_SHIFT)."""
+    global _SLOT_TABLE
+    if _SLOT_TABLE is None:
+        seed = _seed_table()
+        buf, count = _get_slot_obs()
+        table = seed.copy()
+        for i in np.nonzero(count >= LEARN_MIN_OBS)[0]:
+            shift = np.nanmedian(buf[i], axis=0) - seed[i]
+            mag = float(np.hypot(shift[0], shift[1]))
+            if mag > LEARN_DEADBAND:
+                table[i] = seed[i] + shift * min(1.0, LEARN_MAX_SHIFT / mag)
+        _SLOT_TABLE = table
+    return _SLOT_TABLE
+
+
+def update_slot_table(hits, cx, cy, scale):
+    """fold this scan's sightings into the per-slot memory. hits is {slot_idx: (x, y)}, the contour
+    centers of circles that snapped to a slot AND read as a real available node (the caller filters:
+    a bought node's blob merges with its red path and reads ~17px off, and a circle with no rarity
+    is not a node at all). persisted like the ring template so it survives runs."""
+    global _SLOT_TABLE
+    if len(hits) < LEARN_MIN_SNAPPED:
+        return
+    buf, count = _get_slot_obs()
+    now, changed = _LEARN_CLOCK(), False
+    for i, (x, y) in hits.items():
+        last = _SLOT_SEEN_AT.get(i)
+        if last is not None and now - last < LEARN_MIN_GAP_S:
+            continue
+        _SLOT_SEEN_AT[i] = now
+        buf[i, count[i] % LEARN_BUF] = ((x - cx) / scale, (y - cy) / scale)
+        count[i] += 1
+        changed = True
+    if not changed:
+        return
+    _SLOT_TABLE = None
+    try:
+        p = _slot_obs_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(p, buf=buf, count=count, seed=_seed_table())
+    except OSError:
+        pass    # same as the ring template: a failed cache write must not kill a scan
+
+
+def lattice_stats():
+    """how the last find_nodes_in_frame lattice fit went, or None if it didn't fit:
+    {center, scale, snapped, dropped, near_miss, learned, max_shift}. near_miss counts dropped
+    circles sitting just outside an EMPTY slot's tolerance, which is what a moved slot looks like
+    (its node is detected, a little off, and nothing claims the slot); junk mostly lands far from
+    every slot. learned / max_shift report the slots currently overridden by learning."""
+    return _LATTICE_STATS
+
+
 def lattice_slots(cx, cy, scale):
     """slot centers of the bloodweb lattice at a given center and scale.
     returns ((n,2) float xy, (n,) ring index), n=30 at the full three-ring layout."""
-    pts, rings = [], []
-    for ri, (rr, ph, ns) in enumerate(zip(
-            Resolution.LATTICE_RADII, Resolution.LATTICE_PHASES, Resolution.LATTICE_SLOTS)):
-        ang = np.radians(ph + np.arange(ns) * (360.0 / ns))
-        pts.append(np.stack(
-            [cx + scale * rr * np.cos(ang), cy + scale * rr * np.sin(ang)], axis=1))
-        rings.extend([ri] * ns)
-    return np.concatenate(pts), np.asarray(rings)
+    rings = np.repeat(np.arange(len(Resolution.LATTICE_SLOTS)), Resolution.LATTICE_SLOTS)
+    return np.array([cx, cy], dtype=np.float64) + scale * slot_table(), rings
 
 
-def _center_cost(pts, cx_grid, cy_grid, scale):
-    """clipped-and-normalized lattice cost of candidate centers: how far each circle sits from its nearest ring radius, capped at 30px-of-scale.
+def _ring_model():
+    """(centroid offset (2,), mean ring radii about that centroid (n_rings,)) of the slot table.
+    the table hangs off the center NODE but its rings are centered a few px below it, so the coarse
+    radial search has to run about the centroid to see round rings."""
+    table = slot_table()
+    off = table.mean(axis=0)
+    d = np.hypot(table[:, 0] - off[0], table[:, 1] - off[1])
+    bounds = np.cumsum((0,) + tuple(Resolution.LATTICE_SLOTS))
+    return off, np.array([d[a:b].mean() for a, b in zip(bounds, bounds[1:])])
+
+
+def _center_cost(pts, cx_grid, cy_grid, scale, radii):
+    """clipped-and-normalized ring cost of candidate centers: how far each circle sits from its nearest ring radius, capped at 30px-of-scale.
     so junk circles can't drag the fit and it stays comparable ACROSS scales (an un-normalized clip always favors the smaller scale)."""
-    radii = scale * np.asarray(Resolution.LATTICE_RADII)
+    radii = scale * radii
     d = np.sqrt((pts[:, 0, None, None] - cx_grid) ** 2 + (pts[:, 1, None, None] - cy_grid) ** 2)
     resid = np.min(np.abs(d[..., None] - radii), axis=-1)
     return np.minimum(resid / (30.0 * scale), 1.0).mean(axis=0)
@@ -656,7 +837,9 @@ def _fit_center_slots(pts, c0, scale, span, step):
 
 
 def _fit_center_scale_joint(pts, s_lo, s_hi):
-    """joint coarse search over (center, scale): the marginals are unstable (a center found at the wrong scale drifts, a scale swept at the wrong center aliases onto the wrong ring), so sweep scale and grid the center together and keep the jointly cheapest cell."""
+    """joint coarse search over (center, scale) when there is no glow center to anchor on: the marginals are unstable (a center found at the wrong scale drifts, a scale swept at the wrong center aliases onto the wrong ring), so sweep scale and grid the center together and keep the jointly cheapest cell.
+    rings only (the slots refine it after), searched about the table centroid and handed back as the center-node position."""
+    off, radii = _ring_model()
     c0 = pts.mean(axis=0)
     best = None
     for s in np.arange(s_lo, s_hi, 0.05):
@@ -664,98 +847,107 @@ def _fit_center_scale_joint(pts, s_lo, s_hi):
         xs = np.arange(c0[0] - span, c0[0] + span + 1e-6, step)
         ys = np.arange(c0[1] - span, c0[1] + span + 1e-6, step)
         XX, YY = np.meshgrid(xs, ys)
-        cost = _center_cost(pts, XX, YY, s)
+        cost = _center_cost(pts, XX, YY, s, radii)
         iy, ix = np.unravel_index(np.argmin(cost), cost.shape)
         if best is None or cost[iy, ix] < best[0]:
             best = (float(cost[iy, ix]), float(XX[iy, ix]), float(YY[iy, ix]), float(s))
-    return best[1], best[2], best[3]
+    _, gx, gy, s = best
+    return gx - s * off[0], gy - s * off[1], s
 
 
-def _scale_search(d, s_lo, s_hi):
-    """1-d sweep for the lattice scale: the s that puts the circle-to-center distances nearest the ring radii.
-    residuals clip NORMALIZED (resid / clip, like _center_cost) so junk circles can't drag it and a smaller s can't win by shrinking every clip.
-    the caller must bound the sweep off the frame scale: with only one ring occupied (early webs) the inner ring fits ring 1 at half scale exactly, and only the bounds break that tie."""
-    radii = np.asarray(Resolution.LATTICE_RADII)
+def _scale_search(pts, cx, cy, s_lo, s_hi):
+    """1-d sweep for the lattice scale about a fixed center: the s that puts the circles nearest their slots.
+    distances clip NORMALIZED (dist / clip, like _center_cost) so junk circles can't drag it and a smaller s can't win by shrinking every clip.
+    the caller must bound the sweep off the frame scale: with only one ring occupied (early webs) the inner ring would fit the middle one at under half scale, and only the bounds rule that out."""
+    table = slot_table()
     ss = np.arange(s_lo, s_hi, 0.01)
-    resid = np.min(np.abs(d[:, None, None] - ss[None, :, None] * radii[None, None, :]), axis=2)
-    cost = np.minimum(resid / (30.0 * ss[None, :]), 1.0).mean(axis=0)
+    rel = pts - np.array([cx, cy], dtype=pts.dtype)
+    d = np.linalg.norm(rel[None, :, None, :] - ss[:, None, None, None] * table[None, None, :, :], axis=-1)
+    cost = np.minimum(d.min(axis=2) / (30.0 * ss[:, None]), 1.0).mean(axis=1)
     return float(ss[np.argmin(cost)])
 
 
 def fit_lattice(circles, center=None, scale_hint=1.0):
-    """fit (cx, cy, scale) of the slot lattice to find_circles output.
+    """fit (cx, cy, scale) of the slot table to find_circles output; (cx, cy) is the center node.
     center is the glow center when the caller has one (find_center_node), else it is grid-searched jointly with the scale.
-    scale comes from sweeping the circle-to-ring distances against the known ring radii, bounded off scale_hint (the frame's Resolution.scale): a web-bbox crop under-reads the true scale, so the bracket runs 0.85-1.6x, wide enough for crop-vs-full but too narrow for the half-scale alias a single-ring web would otherwise fit.
+    scale comes from sweeping the circles against the slot table, bounded off scale_hint (the frame's Resolution.scale): a web-bbox crop under-reads the true scale, so the bracket runs 0.85-1.6x, wide enough for crop-vs-full but too narrow for one ring to alias onto another.
     (the detected circle radii are NOT the scale source: dist-transform peaks stop at the socket ring and under-read ~20%.)
     returns None when the circles are too few or the best fit doesn't hold the lattice."""
     if len(circles) < (3 if center is not None else 6):
         return None
-    pts = np.asarray([(x, y) for x, y, _ in circles], dtype=np.float32)
-    radii = np.asarray(Resolution.LATTICE_RADII)
+    pts = np.asarray([(x, y) for x, y, _ in circles], dtype=np.float64)
+    table = slot_table()
     s_lo, s_hi = 0.85 * scale_hint, 1.6 * scale_hint
 
     if center is not None:
         cx, cy = float(center[0]), float(center[1])
-        d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
-        s = _scale_search(d, s_lo, s_hi)
+        s = _scale_search(pts, cx, cy, s_lo, s_hi)
     else:
         cx, cy, s = _fit_center_scale_joint(pts, s_lo, s_hi)
         cx, cy = _fit_center_slots(pts, (cx, cy), s, span=80.0, step=4.0)
-        d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
-        s = _scale_search(d, max(s_lo, s - 0.1), min(s_hi, s + 0.1))
-    for _ in range(2):   # polish scale on the inlier median, re-center when the center was fitted
-        d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
-        ring = np.argmin(np.abs(d[:, None] - s * radii[None, :]), axis=1)
-        ratio = d / radii[ring]
-        ok = np.abs(ratio - s) <= 0.08 * s
+        s = _scale_search(pts, cx, cy, max(s_lo, s - 0.1), min(s_hi, s + 0.1))
+
+    def slot_dists():
+        rel = pts - (cx, cy)
+        d = np.linalg.norm(rel[:, None, :] - s * table[None, :, :], axis=-1)
+        j = np.argmin(d, axis=1)
+        return rel, j, d[np.arange(len(pts)), j]
+
+    for _ in range(2):   # polish scale on the inliers (least squares about the center), re-center when the center was fitted
+        rel, j, d = slot_dists()
+        ok = d <= LATTICE_SNAP_TOL * s
         if ok.sum() >= 3:
-            s = float(np.median(ratio[ok]))
+            t = table[j[ok]]
+            s = float((rel[ok] * t).sum() / (t * t).sum())
         if center is None:
             cx, cy = _fit_center_slots(pts, (cx, cy), s, span=8.0, step=1.0)
-    d = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
-    inliers = int((np.min(np.abs(d[:, None] - s * radii[None, :]), axis=1)
-                   <= LATTICE_SNAP_TOL * s).sum())
-    if inliers < 3:
+    _, _, d = slot_dists()
+    if int((d <= LATTICE_SNAP_TOL * s).sum()) < 3:
         return None   # the circles don't hold the lattice (not a bloodweb frame?)
     return cx, cy, s
 
 
 def snap_to_lattice(circles, cx, cy, scale):
     """assign each circle to its nearest slot, one circle per slot (nearest wins).
-    snapped nodes take the SLOT position and calibrated radius: a real node sits within ~10px of its slot while a merged-contour centroid can drift 40px off, so the slot is the safer click/crop center.
-    returns (snapped [(x,y,r,slot_idx)], taken slot-idx set, dropped [(x,y,r,slot_dist)], tpl_pts well-centered circle centers)."""
+    snapped nodes take the SLOT position and calibrated radius: a real node sits within a few px of its slot while a merged-contour centroid can drift 40px off, so the slot is the safer click/crop center.
+    returns (snapped [(x,y,r,slot_idx)], hits {slot_idx: circle (x,y)}, dropped [(x,y,r,slot_dist,slot_idx)], tpl_pts well-centered circle centers)."""
     slots, _ = lattice_slots(cx, cy, scale)
-    node_r = Resolution.NODE_RADIUS * scale
+    node_r = node_radius() * scale
     best, dropped = {}, []
     for x, y, r in circles:
         d = np.hypot(slots[:, 0] - x, slots[:, 1] - y)
         i = int(np.argmin(d))
         if d[i] > LATTICE_SNAP_TOL * scale:
-            dropped.append((x, y, r, float(d[i])))
+            dropped.append((x, y, r, float(d[i]), i))
         elif i not in best or d[i] < best[i][0]:
             best[i] = (float(d[i]), (x, y))
     snapped = [(float(slots[i][0]), float(slots[i][1]), node_r, i) for i in sorted(best)]
+    hits = {i: xy for i, (_, xy) in best.items()}
     tpl_pts = [xy for dist, xy in best.values() if dist <= LATTICE_TPL_TOL * scale]
-    return snapped, set(best), dropped, tpl_pts
+    return snapped, hits, dropped, tpl_pts
 
 
 _RING_TPL = None    # cached [gray_sum, grad_sum, n] for the run
 
 
 def _ring_tpl_path():
-    return paths.template_cache_dir() / "ring-template.npz"
+    return paths.template_cache_dir() / f"ring-template-v{LAYOUT_VERSION}.npz"
 
 
 def _get_ring_tpl():
     global _RING_TPL
     if _RING_TPL is None:
-        p = _ring_tpl_path()
-        if p.exists():
-            z = np.load(p)
-            _RING_TPL = [z["gray"], z["grad"], int(z["n"])]
-        else:
-            _RING_TPL = [np.zeros((TPL_CANON, TPL_CANON), np.float64),
-                         np.zeros((TPL_CANON, TPL_CANON), np.float64), 0]
+        tpl = [np.zeros((TPL_CANON, TPL_CANON), np.float64),
+               np.zeros((TPL_CANON, TPL_CANON), np.float64), 0]
+        try:
+            p = _ring_tpl_path()
+            if p.exists():
+                z = np.load(p)
+                if z["gray"].shape == tpl[0].shape:   # a template cut at another size can't be summed into
+                    tpl = [z["gray"], z["grad"], int(z["n"])]
+        except Exception:
+            pass    # unreadable cache: start the template over, it re-warms in a couple of scans
+        _RING_TPL = tpl
     return _RING_TPL
 
 
@@ -855,6 +1047,12 @@ STATE_ENTITY = "entity"
 
 # bought: a BRIGHT red ring on the 0.74-0.90r band. dead clean, 0.45 vs 0.09 over every web measured.
 BOUGHT_HOT_MIN = 0.22
+# the same read on a slot NOTHING claimed, to list the bought nodes the contour pass and the presence
+# template both miss (the plate is dimmed out and the ring merges into the red path lines, so neither
+# sees a node there). stricter than BOUGHT_HOT_MIN because there is no detection backing it up: over 62
+# unclaimed slots on 11 webs the real bought nodes read 0.89-0.96 and the empty slots 0.00-0.02, bar
+# the bottom slot over the campfire at 0.22.
+BOUGHT_EMPTY_MIN = 0.55
 
 # entity: black socket OR maroon halo. an OR, not an AND (2026-07-13 retune, 87 labeled entity nodes
 # + 642 available): the halo is an ADDITIVE glow, so over the bright campfire at the bottom of the web
@@ -878,6 +1076,12 @@ STATE_COLORS = {
     STATE_BOUGHT: (0, 0, 255),         # red
     STATE_ENTITY: (255, 0, 255),       # magenta
 }
+# an AVAILABLE node's ring also says where it stands on the priority list, when the caller knows
+# (draw_detections' priority argument; the run loop passes spender.priority_standing): green if some
+# rule wants it, brighter the higher that rule ranks, blue if nothing on the list does.
+PRIORITY_GREEN = (130, 255)        # ring's green channel, lowest ranked rule -> top of the list
+UNLISTED_COLOR = (255, 144, 30)    # blue (bgr), light enough to read over the dark web
+CENTER_COLOR = (255, 255, 255)     # the auto-spend node: not a buy target, so off the green/blue scale
 STATE_LABELS = {
     STATE_BOUGHT: "grabbed: us",
     STATE_ENTITY: "grabbed: entity",
@@ -901,20 +1105,29 @@ def _annulus_px(hsv, x, y, r, lo, hi, min_px=20):
     return px if len(px) >= min_px else None
 
 
+def _bought_frac(hsv, x, y, r):
+    """fraction of the 0.74-0.90r band that is bright red, the bought ring's signature; None when the
+    band runs off the frame."""
+    inner = _annulus_px(hsv, x, y, r, 0.74, 0.90)
+    if inner is None:
+        return None
+    h, s, v = inner[:, 0].astype(int), inner[:, 1].astype(int), inner[:, 2].astype(int)
+    seam = np.minimum(h, 180 - h) <= 8   # red hue, wrap-safe; tight enough that ultra-rare's pink (h=171) stays out
+    return float((seam & (s >= 110) & (v >= 80)).mean())
+
+
 def read_node_state(hsv, x, y, r):
     """'available' | 'bought' | 'entity' for one node, read off its socket ring (see the block above).
     r is the LATTICE socket radius (Resolution.NODE_RADIUS * scale), not isolate's r_ref: a taken
     node's disk color is meaningless so its r_ref can't be trusted (and isolate often fails outright).
     an unreadable ring returns 'available', i.e. the pre-state behavior of treating every node as buyable."""
-    inner = _annulus_px(hsv, x, y, r, 0.74, 0.90)
+    hot = _bought_frac(hsv, x, y, r)
     socket = _annulus_px(hsv, x, y, r, 0.82, 1.00)
     ring = _annulus_px(hsv, x, y, r, 0.90, 1.12)
-    if inner is None or socket is None or ring is None:
+    if hot is None or socket is None or ring is None:
         return STATE_AVAILABLE
 
-    h, s, v = inner[:, 0].astype(int), inner[:, 1].astype(int), inner[:, 2].astype(int)
-    seam = np.minimum(h, 180 - h) <= 8   # red hue, wrap-safe; tight enough that ultra-rare's pink (h=171) stays out
-    if float((seam & (s >= 110) & (v >= 80)).mean()) >= BOUGHT_HOT_MIN:
+    if hot >= BOUGHT_HOT_MIN:
         return STATE_BOUGHT
 
     black = float((socket[:, 2] <= ENTITY_BLACK_V).mean())                        # blacked-out socket
@@ -970,6 +1183,9 @@ def find_nodes_in_frame(
     ) # list of (x, y, r)
     circles = [(x, y, r, None) for x, y, r in circles]   # (x, y, r, slot); slot filled in by the lattice snap
     ring_r = None   # lattice socket radius, the geometry read_node_state's annuli are fractions of
+    fit, hits = None, {}   # the lattice fit and its {slot: contour center} snaps, for the slot learning below
+    global _LATTICE_STATS
+    _LATTICE_STATS = None
 
     if use_lattice and circles:
         if center is None:
@@ -983,13 +1199,20 @@ def find_nodes_in_frame(
                       f"center {'found' if center else 'missing'}), keeping raw detections")
         else:
             cx, cy, s = fit
-            ring_r = Resolution.NODE_RADIUS * s
-            snapped, taken, dropped, tpl_pts = snap_to_lattice(
+            ring_r = node_radius() * s
+            snapped, hits, dropped, tpl_pts = snap_to_lattice(
                 [(x, y, r) for x, y, r, _ in circles], cx, cy, s)
+            taken = set(hits)
+            shift = np.hypot(*(slot_table() - _seed_table()).T)
+            _LATTICE_STATS = {
+                "center": (cx, cy), "scale": s, "snapped": len(snapped), "dropped": len(dropped),
+                "near_miss": sum(1 for *_, d, i in dropped if d <= NEAR_MISS_MAX * s and i not in taken),
+                "learned": int((shift > 0).sum()), "max_shift": float(shift.max()),
+            }
             if debug:
                 print(f"[lattice] center=({cx:.0f},{cy:.0f}) scale={s:.3f}: "
                       f"{len(snapped)} snapped, {len(dropped)} junk dropped")
-                for x, y, r, d in dropped:
+                for x, y, r, d, _ in dropped:
                     print(f"[lattice]   dropped ({x:.0f},{y:.0f}) r={r:.0f}, {d:.0f}px off-slot")
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
             grad = _grad_mag(gray)
@@ -1002,8 +1225,15 @@ def find_nodes_in_frame(
                     if debug:
                         print(f"[lattice] recovered miss at ({x},{y}) presence={score:.2f}")
                     circles.append((x, y, ring_r, i))
+                    taken.add(i)
+                # bought nodes nothing found: the slot's ring is the only evidence, and it is enough (BOUGHT_EMPTY_MIN)
+                for i, p in enumerate(slots):
+                    if i not in taken and (_bought_frac(hsv, p[0], p[1], ring_r) or 0.0) >= BOUGHT_EMPTY_MIN:
+                        if debug:
+                            print(f"[lattice] bought node on empty slot {i} at ({p[0]:.0f},{p[1]:.0f})")
+                        circles.append((float(p[0]), float(p[1]), ring_r, i))
 
-    nodes = []
+    nodes, learn = [], {}
     for x, y, r, slot in circles:
         # state first: a taken node's disk color is meaningless, so its rarity read (and isolate, and
         # the matcher) are all garbage. keep it anyway, unrarity'd, so the loop knows the slot is dead
@@ -1019,6 +1249,11 @@ def find_nodes_in_frame(
         # runners-up ride along for isolate_node_glyph's retry; appended so index unpackers stay valid.
         nodes.append((int(x), int(y), int(r), rarity, slot, state, ring_r,
                       rarity_candidates(disk_hsv)))
+        if state == STATE_AVAILABLE and slot in hits:
+            learn[slot] = hits[slot]   # a contour snap that also reads as a live node: fit to teach the slot table
+
+    if fit is not None:
+        update_slot_table(learn, fit[0], fit[1], fit[2])
 
     if debug:
         _show(draw_detections(frame, nodes), "find_nodes")
@@ -1372,22 +1607,27 @@ def _score_str(n):
     return f"d{int(s)}" if n.get("matcher", "phash") == "phash" else f"s{s:.2f}"
 
 
-def draw_detections(frame, nodes):
+def draw_detections(frame, nodes, priority=None):
     """draw each node (circle + label) onto a copy of the frame. accepts detect() result dicts,
     the find_nodes_in_frame tuples, or spender's Node objects, so it works at any stage of the pipeline.
+    priority, when given, is a list parallel to nodes saying where each stands on the priority list:
+    None (no rule wants it, drawn blue) or (strength 0..1, label) (wanted: green, brighter the higher
+    it ranks, label added to its text). without it every available node is plain green as before.
     a grabbed node (bought / entity) keeps its identity lines and gains a 'grabbed: by-who' banner on
     top, colored + ringed by state: a node grabbed MID-WEB was identified back when it was still
     available, and that read is exactly what says whether the thing we just lost was one we wanted.
     (a node already grabbed at the first scan never got identified, since detect skips the matcher on
     it, so it has nothing under the banner to show.)"""
     out = frame.copy()
-    for n in nodes:
+    for idx, n in enumerate(nodes):
         state = STATE_AVAILABLE
+        is_center = False
         if isinstance(n, dict):
             x, y, r = n["x"], n["y"], n["r"]
             state = n.get("state", STATE_AVAILABLE)
             match = n.get("match")
-            if n.get("kind") == "center":
+            is_center = n.get("kind") == "center"
+            if is_center:
                 lines = ["autospend"]
             else:
                 lines = [STATE_LABELS[state]] if state != STATE_AVAILABLE else []
@@ -1404,7 +1644,8 @@ def draw_detections(frame, nodes):
             # spender.Node: the boundary object the live loop resolves nodes into, post-ocr
             x, y, r = n.x, n.y, n.r
             state = n.state
-            if n.is_center:
+            is_center = n.is_center
+            if is_center:
                 lines = ["autospend"]
             else:
                 lines = [STATE_LABELS[n.state]] if n.taken else []
@@ -1418,7 +1659,23 @@ def draw_detections(frame, nodes):
                         f"ocr: {ocr_read}",
                     ]
         col = STATE_COLORS.get(state, (0, 255, 0))   # taken nodes stand out at a glance in the debug view
-        cv2.circle(out, (x, y), r, col, 2)
+        ring_col, ring_w = col, 2
+        if is_center:
+            col = ring_col = CENTER_COLOR
+        elif priority is not None and state == STATE_AVAILABLE:
+            standing = priority[idx]
+            if standing is None:
+                col = ring_col = UNLISTED_COLOR
+            else:
+                # only the ring dims with rank: the text stays full green (a dim label is unreadable
+                # over the web) and carries the exact tier instead. the ring is a px heavier too, so a
+                # low-ranked wanted node still reads as wanted on a green plate and at fit zoom.
+                strength, label = standing
+                lo, hi = PRIORITY_GREEN
+                ring_col = (0, int(round(lo + (hi - lo) * min(1.0, max(0.0, strength)))), 0)
+                ring_w = 3
+                lines = [f"{lines[0]}  {label}"] + lines[1:] if lines else [label]
+        cv2.circle(out, (x, y), r, ring_col, ring_w)
         # stack the lines just above the circle, last line nearest the rim
         for i, line in enumerate(lines):
             org = (x - r, y - r - 6 - (len(lines) - 1 - i) * 14)

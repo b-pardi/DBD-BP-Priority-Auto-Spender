@@ -53,21 +53,32 @@ class Resolution:
     WEB_BBOX_FALLBACK = (300 / BASELINE_W, 200 / BASELINE_H,
                           1500 / BASELINE_W, 1300 / BASELINE_H)  # detect.py debug cockpit's fixed test crop
 
-    # bloodweb slot lattice in baseline px: nodes sit on three fixed rings around the web center
-    # (inner ring only has the 6 slots at 30+60k degrees; the even-60 junctions binarize circle-ish
-    # but never hold a node). measured off 17 webs: every real node lands within ~10px of a slot,
-    # every junk detection 40px+ off, so snapping separates them cleanly. detect fits center + scale
-    # per frame from the circles, so these need no per-resolution tuning.
-    LATTICE_RADII = (163.5, 330.5, 474.5)                  # ring radii
-    LATTICE_PHASES = (30.0, 15.0, 0.0)                     # first-slot angle per ring, degrees
-    LATTICE_SLOTS = (6, 12, 12)                            # slots per ring, evenly spaced
-    NODE_RADIUS = 49.5                                     # node disk radius, snapped detections are forced to this
+    # bloodweb slot table in baseline px, as (dx, dy) offsets from the CENTER NODE (the glow
+    # find_center_node reads), image coords so +y is down. nodes sit at 30 fixed slots in three rings
+    # of 6, 12 and 12, the same spots on every web (repeatable to ~1px) but NOT on an ideal polar
+    # grid: since the layout change first seen dec 2026 a slot sits up to 35px off the nearest ring/angle position
+    # and the rings aren't centered on the center node, so the table is measured, not computed
+    # (tools/calibrate_layout.py rebuilds it from saved frames). ordered ring by ring outward, each
+    # ring by angle from its first slot (~30, ~15, ~0 degrees). every real node lands within a few px
+    # of its slot and junk lands well off, so snapping separates them. detect fits the scale per
+    # frame and tracks small per-slot moves on top of this (detect.LEARN_*), so it needs no
+    # per-resolution tuning.
+    LATTICE_SLOTS = (6, 12, 12)                            # slots per ring, inner to outer
+    LATTICE_SEED = (
+        (120.0, 68.0), (0.0, 148.0), (-120.0, 68.0), (-127.0, -45.0), (0.0, -118.0), (126.0, -52.5),
+        (294.0, 89.0), (221.0, 208.0), (81.0, 282.0), (-80.0, 282.0), (-213.0, 208.0), (-282.0, 82.0),
+        (-282.0, -52.0), (-213.0, -192.0), (-80.0, -270.0), (73.0, -271.0), (213.0, -192.0), (293.0, -58.0),
+        (470.0, 9.0), (411.0, 249.0), (237.0, 411.0), (0.0, 476.0), (-230.0, 423.0), (-385.0, 262.0),
+        (-458.0, 44.0), (-385.0, -218.0), (-222.0, -384.0), (0.0, -453.0), (240.0, -397.0), (392.0, -231.5),
+    )
+    NODE_RADIUS = 42.0                                     # node ring radius, snapped detections are forced to this
 
     @property
     def web_span_px(self):
-        """web's full diameter in px (outer ring + a node disk either side).
+        """web's full diameter in px (the furthest slot + a node disk, either side of the center).
         backstops ocr.find_web_bbox's right edge, which is unreliable off the baseline aspect ratio."""
-        return 2 * (self.LATTICE_RADII[-1] + self.NODE_RADIUS) * self.scale
+        reach = max((x * x + y * y) ** 0.5 for x, y in self.LATTICE_SEED)
+        return 2 * (reach + self.NODE_RADIUS) * self.scale
 
     @classmethod
     def from_frame(cls, frame):

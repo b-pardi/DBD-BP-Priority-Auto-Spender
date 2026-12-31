@@ -43,6 +43,8 @@ IDLE_POLL_S = 0.05   # how often the loop re-checks the switch while idle or pau
 REPICK_TOL_PX = 20   # spot-match tolerance for the don't-repick guard, tune with node spacing
 PARK_TOL_PX = 25     # how far the cursor may drift from PARK_XY before a scan re-parks it
 PARK_FADE_S = 0.5    # post-re-park wait for a hovered tooltip to fade before the re-grab
+LAYOUT_NEAR_MISS_MIN = 4   # near misses in one scan that read as a moved web layout (a matching layout scans 0, a moved one 6-11)
+LAYOUT_STRIKES = 2         # consecutive such scans before warning, so one transition frame can't trip it
 
 DEFAULT_CONFIG = paths.config_path()   # frozen-aware: repo config/ in dev, %APPDATA%/dbdbp-pas when frozen
 VALID_CATEGORIES = {"item", "addon", "offering", "perk", "power"}
@@ -419,6 +421,24 @@ def _log_scan_summary(nodes):
               f"trusting the {n.matched_category!r} match")
 
 
+def _layout_drift(strikes):
+    """count consecutive scans whose lattice fit left several circles just off EMPTY slots
+    (detect.lattice_stats), and say so once when it sticks. that pattern is a game update having
+    moved the web's slots further than detect's slot learning can follow: nodes are being found but
+    thrown away as junk, which otherwise looks like the tool silently skipping half the web.
+    returns the new strike count (0 on a healthy or unfitted scan)."""
+    st = detect.lattice_stats()
+    if st is None or st["near_miss"] < LAYOUT_NEAR_MISS_MIN:
+        return 0
+    strikes += 1
+    if strikes == LAYOUT_STRIKES:
+        print(f"[lattice] WARNING: {st['near_miss']} detected circles sit just off empty slots "
+              f"({st['snapped']} on-slot). the bloodweb layout looks different from the one this "
+              "version was measured on, so nodes are being missed. check for an update "
+              "(from source: tools/calibrate_layout.py re-measures it from saved frames)")
+    return strikes
+
+
 def resolve_uncertain(nodes, frame, region, rows, debug=False, hover_delay_s=None,
                       weak_match_fallback=True, switch=None):
     """settle identity for nodes flagged needs_resolution via an ocr hover scan.
@@ -539,6 +559,30 @@ def choose_next(nodes, config):
         choice.pick_tier, choice.pick_rank, choice.pick_ordered = ti + 1, None, False
         return choice
     return None
+
+
+def priority_standing(nodes, config):
+    """where each node stands on the priority list, for the debug overlay's ring colors
+    (detect.draw_detections). returns a list parallel to nodes: None for a node no rule wants (or
+    that can't be bought: center, pooled out, taken), else (strength, label). strength runs 1.0 for
+    the top of the list down to 0.0 for the bottom, in the same steps choose_next walks: a normal
+    tier is one step (its rules rank equal), an ordered tier is one step per rule. the label names
+    the step ('tier 2', or 'tier 2 #3' in an ordered tier).
+    a few dozen Node.matches calls per scan (nodes x rules, measured in microseconds), so it costs
+    nothing next to the scan itself."""
+    steps = []   # (label, rules), most wanted first
+    for ti, tier in enumerate(config.get("priorities", []), start=1):
+        rules = tier_rules(tier)
+        if tier_is_ordered(tier):
+            steps += [(f"tier {ti} #{rank}", [rule]) for rank, rule in enumerate(rules, start=1)]
+        elif rules:
+            steps.append((f"tier {ti}", rules))
+    span = max(len(steps) - 1, 1)
+    out = []
+    for n in nodes:
+        hit = next((i for i, (_, rules) in enumerate(steps) if any(n.matches(r) for r in rules)), None)
+        out.append(None if hit is None else (1.0 - hit / span if len(steps) > 1 else 1.0, steps[hit][0]))
+    return out
 
 
 def _pick_note(node):
@@ -799,6 +843,7 @@ def run(source, config, switch, rows, click=True, debug=False, frame_sink=None, 
         print(f"# --- spend run {time.strftime('%Y-%m-%d %H:%M:%S')} "
               f"({'dry-run' if dry_run else 'LIVE'}, matcher={config.get('matcher', 'ncc')}) ---")
 
+    layout_strikes = 0   # consecutive scans that looked like a moved web layout (see _layout_drift)
     while not switch.killed:
         if not switch.running:
             time.sleep(IDLE_POLL_S)       # idle or paused: touch nothing, wait for start or kill
@@ -881,11 +926,13 @@ def run(source, config, switch, rows, click=True, debug=False, frame_sink=None, 
 
         if debug:
             _log_scan_summary(nodes)
+        if frame is not None:   # live scans only, the sim never runs the lattice fit
+            layout_strikes = _layout_drift(layout_strikes)
         nodes = resolve_uncertain(nodes, frame, region, rows, debug=debug, hover_delay_s=hover_s,
                                   weak_match_fallback=config.get("weak_match_fallback", True),
                                   switch=switch)
         if debug and frame is not None:
-            annotated = detect.draw_detections(frame, nodes)
+            annotated = detect.draw_detections(frame, nodes, priority_standing(nodes, config))
             if frame_sink is not None:
                 frame_sink(annotated, frame)
             _save_scan_frames(frame, annotated)
@@ -961,7 +1008,8 @@ def run(source, config, switch, rows, click=True, debug=False, frame_sink=None, 
                     # or 7 others, so log it to build a picture of what the risk actually looks like.
                     print("[state] " + ", ".join(f"+{v} {k}" for k, v in sorted(delta.items())))
                     if frame_sink is not None:   # repaint so the debug view shows what just died
-                        frame_sink(detect.draw_detections(frame, nodes), frame)
+                        frame_sink(detect.draw_detections(frame, nodes, priority_standing(nodes, config)),
+                                   frame)
 
         if switch.killed:                 # killed: bail before the auto-spend
             break

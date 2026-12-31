@@ -459,6 +459,11 @@ class InstructionsScreen(ctk.CTkFrame):
         self._bullet(body, "Detector view. The live captured frame with the detector's boxes drawn "
                           "on top, so you can see which nodes it found, what it thinks each one is, "
                           "and which it missed. Zoom and pan with the buttons or the mouse wheel.")
+        self._bullet(body, "Ring colors. Green means a rule on your priority list wants that node, "
+                          "and the brighter the ring the higher it sits on the list (its label "
+                          "names the tier). Blue means it was detected but nothing on your list "
+                          "wants it. Red is already bought, magenta was taken by the entity, and "
+                          "the white ring is the center auto-spend node.")
         self._bullet(body, "OCR readout. The prestige, bloodweb level, and bloodpoint values it read "
                           "off the screen, so you can check them against what the game shows.")
         self._bullet(body, "Save frame. Writes the current frame to the debug folder as PNGs, both "
@@ -467,6 +472,30 @@ class InstructionsScreen(ctk.CTkFrame):
         self._bullet(body, "Maintenance. Open or clear the regenerable cache and the debug-output "
                           "folder, and re-run the icon scraper. Clearing the cache is always safe, "
                           "it rebuilds on demand.")
+
+        self._subhead(body, "If a game update moves the bloodweb")
+        self._para(
+            body,
+            "The detector expects each of the 30 node slots at a known spot around the center node. "
+            "When an update shifts the web, nodes get missed or circled off-center, and the log may "
+            "warn that the layout looks different. You can line the slots back up yourself:")
+        self._numbered(body, [
+            "With the bloodweb on screen, run once with debugging on (a dry run is fine) so the "
+            "Debug view has a frame. A fresh web with few bought nodes works best.",
+            "Click Edit layout at the top right of the Detector view. The 30 slots are drawn over "
+            "the frame.",
+            "Click Snap to this frame. Every slot with a node in it jumps onto that node and turns "
+            "green. Slots that were empty in this web stay amber.",
+            "Fix what is left: drag a circle to move one slot, or hold Shift and drag to resize its "
+            "whole ring. Scanning another web and snapping again fills in more slots. Use the node "
+            "size buttons if the circles are bigger or smaller than the nodes.",
+            "Stop the run, then click Apply. The next scan uses your layout. Reset to built-in "
+            "undoes it.",
+        ])
+        self._para(
+            body,
+            "Small shifts fix themselves over a few webs without any of this. An app update that "
+            "ships a new built-in layout replaces yours.")
 
         self._subhead(body, "Capturing a report")
         self._numbered(body, [
